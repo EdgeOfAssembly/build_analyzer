@@ -152,7 +152,7 @@ The tool only extracts these files into memory:
 
 ## License
 
-Copyright (c) 2025 Traveler
+Copyright (c) 2025 EdgeOfAssembly
 
 This project is dual-licensed:
 
@@ -166,7 +166,7 @@ See the [LICENSE](LICENSE) file for the full license text.
 
 For commercial use or if you need a license other than GPLv3, please contact the author:
 
-**Traveler**  
+**EdgeOfAssembly**  
 Email: haxbox2000@gmail.com
 
 ## Contributing
@@ -175,4 +175,4 @@ Contributions are welcome! Please ensure any contributions are compatible with t
 
 ## Author
 
-**Traveler** - haxbox2000@gmail.com
+**EdgeOfAssemblly** - haxbox2000@gmail.com
