@@ -14,6 +14,7 @@ A Python tool for analyzing build system configurations without extracting archi
 - **Memory-Efficient**: Streams through archives and only extracts relevant build files into memory
 - **Dependency Detection**: Identifies required and optional dependencies
 - **Build Options**: Lists available configuration options and switches
+- **JSON Output**: Machine-readable JSON output for integration with other tools
 
 ## Requirements
 
@@ -24,7 +25,7 @@ A Python tool for analyzing build system configurations without extracting archi
 ### Required Dependencies
 
 - Python standard library modules (no external dependencies required for basic functionality):
-  - `os`, `re`, `sys`, `tarfile`, `io`, `tempfile`, `shutil`
+  - `argparse`, `json`, `logging`, `os`, `re`, `sys`, `tarfile`, `io`
 
 ### Optional Dependencies
 
@@ -44,8 +45,8 @@ No installation required. Simply download `build_analyzer.py` and run it with Py
 
 ```bash
 # Clone the repository or download the script
-git clone https://github.com/EdgeOfAssembly/RetroCodeMess.git
-cd RetroCodeMess/build_analyzer
+git clone https://github.com/EdgeOfAssembly/build_analyzer.git
+cd build_analyzer
 ```
 
 ## Usage
@@ -58,6 +59,9 @@ python3 build_analyzer.py /path/to/source/directory
 
 # Analyze a tar archive (without extracting to disk!)
 python3 build_analyzer.py project-1.0.tar.xz
+
+# Output in JSON format for machine-readable output
+python3 build_analyzer.py --json project-1.0.tar.xz
 ```
 
 ### Examples
@@ -148,7 +152,7 @@ The tool only extracts these files into memory:
 
 ## License
 
-Copyright (c) 2024 Traveler
+Copyright (c) 2025 Traveler
 
 This project is dual-licensed:
 

@@ -1,10 +1,11 @@
+import argparse
+import json
+import logging
 import os
 import re
 import sys
 import tarfile
 import io
-import tempfile
-import shutil
 
 # Optional zstd support
 try:
@@ -12,6 +13,9 @@ try:
     ZSTD_AVAILABLE = True
 except ImportError:
     ZSTD_AVAILABLE = False
+
+# Configure logging
+logging.basicConfig(level=logging.WARNING, format='%(levelname)s: %(message)s')
 
 def version_key(v):
     if v == 'Not specified':
@@ -58,14 +62,8 @@ def clean_autotools_content(content):
             lines.append(line)
     return '\n'.join(lines)
 
-def clean_makefile_content(content):
-    lines = []
-    for line in content.splitlines():
-        if not line.strip().startswith('#'):
-            lines.append(line)
-    return '\n'.join(lines)
-
-def clean_cmake_meson_content(content):
+def clean_comment_lines(content):
+    """Remove lines starting with # comments (used for Makefile, CMake, Meson)."""
     lines = []
     for line in content.splitlines():
         if not line.strip().startswith('#'):
@@ -74,9 +72,10 @@ def clean_cmake_meson_content(content):
 
 def parse_configure(file_path):
     try:
-        with open(file_path, 'r') as f:
+        with open(file_path, 'r', encoding='utf-8') as f:
             raw_content = f.read()
-    except:
+    except (IOError, OSError, UnicodeDecodeError) as e:
+        logging.warning(f"Could not read {file_path}: {e}")
         return 'Not specified', 'Not specified', [], [], []
     content = clean_autotools_content(raw_content)
     # Autoconf version
@@ -195,11 +194,12 @@ def parse_configure(file_path):
 
 def parse_automake(file_path, current_am_ver):
     try:
-        with open(file_path, 'r') as f:
+        with open(file_path, 'r', encoding='utf-8') as f:
             raw_content = f.read()
-    except:
+    except (IOError, OSError, UnicodeDecodeError) as e:
+        logging.warning(f"Could not read {file_path}: {e}")
         return current_am_ver
-    content = clean_makefile_content(raw_content)
+    content = clean_comment_lines(raw_content)
     # AUTOMAKE_OPTIONS
     am_options = re.search(r'AUTOMAKE_OPTIONS\s*=\s*([^\n]*)', content, re.M)
     if am_options:
@@ -213,11 +213,12 @@ def parse_automake(file_path, current_am_ver):
 
 def parse_cmake(file_path):
     try:
-        with open(file_path, 'r') as f:
+        with open(file_path, 'r', encoding='utf-8') as f:
             raw_content = f.read()
-    except:
+    except (IOError, OSError, UnicodeDecodeError) as e:
+        logging.warning(f"Could not read {file_path}: {e}")
         return None, [], []
-    content = clean_cmake_meson_content(raw_content)
+    content = clean_comment_lines(raw_content)
     # version
     min_req = re.search(r'cmake_minimum_required\s*\(\s*VERSION\s*(\d+\.\d+(?:\.\d+)?)', content, re.I | re.M)
     ver = min_req.group(1) if min_req else None
@@ -243,11 +244,12 @@ def parse_cmake(file_path):
 
 def parse_meson(file_path):
     try:
-        with open(file_path, 'r') as f:
+        with open(file_path, 'r', encoding='utf-8') as f:
             raw_content = f.read()
-    except:
+    except (IOError, OSError, UnicodeDecodeError) as e:
+        logging.warning(f"Could not read {file_path}: {e}")
         return None, [], []
-    content = clean_cmake_meson_content(raw_content)
+    content = clean_comment_lines(raw_content)
     # version
     ver_match = re.search(r'meson_version\s*:\s*[\'\"]\s*([><=]+)?\s*(\d+\.\d+(?:\.\d+)?)', content, re.I | re.M)
     ver = ver_match.group(2) if ver_match else 'Not specified'
@@ -380,7 +382,10 @@ def get_tar_mode(path):
 
 
 def open_tar_archive(path):
-    """Open a tar archive, handling zstd compression if available."""
+    """Open a tar archive, handling zstd compression if available.
+    
+    Returns a tarfile object. The caller is responsible for closing it.
+    """
     mode = get_tar_mode(path)
     
     if mode == 'zstd':
@@ -389,13 +394,13 @@ def open_tar_archive(path):
             print("Install it with: pip install zstandard")
             sys.exit(1)
         # Decompress zstd and wrap in tarfile
+        # Read entire file to avoid resource leaks with the context manager
         with open(path, 'rb') as f:
             dctx = zstd.ZstdDecompressor()
-            decompressed = dctx.stream_reader(f)
-            # We need to read the entire decompressed content since tarfile
-            # needs a seekable file for some operations
-            decompressed_data = io.BytesIO(decompressed.read())
-            return tarfile.open(fileobj=decompressed_data, mode='r:')
+            # Read and decompress the entire content
+            compressed_data = f.read()
+            decompressed_data = io.BytesIO(dctx.decompress(compressed_data))
+        return tarfile.open(fileobj=decompressed_data, mode='r:')
     else:
         return tarfile.open(path, mode)
 
@@ -416,25 +421,22 @@ def should_extract_file(member_name):
     return False
 
 
-def get_archive_project_root(members):
-    """Determine the project root directory from tar archive members."""
-    # Look for the shortest path containing a build file
-    build_file_paths = []
-    for name in members:
-        basename = os.path.basename(name).lower()
-        if basename in BUILD_FILE_PATTERNS:
-            build_file_paths.append(os.path.dirname(name))
+def is_safe_tar_member(member, base_path="."):
+    """Check if a tar member is safe to extract (no path traversal)."""
+    # Resolve the absolute path of the member
+    member_path = os.path.normpath(os.path.join(base_path, member.name))
+    base_abs = os.path.abspath(base_path)
+    member_abs = os.path.abspath(member_path)
     
-    if not build_file_paths:
-        return None
+    # Check if the member path is within the base path
+    if not member_abs.startswith(base_abs + os.sep) and member_abs != base_abs:
+        return False
     
-    # Find the common prefix (project root)
-    if len(build_file_paths) == 1:
-        return build_file_paths[0]
+    # Check for suspicious path components
+    if member.name.startswith('/') or '..' in member.name.split('/'):
+        return False
     
-    # Get common prefix of all paths
-    common = os.path.commonpath(build_file_paths) if build_file_paths else ''
-    return common
+    return True
 
 
 def extract_build_files_to_memory(tar):
@@ -448,6 +450,11 @@ def extract_build_files_to_memory(tar):
         if not member.isfile():
             continue
         
+        # Security: validate path to prevent path traversal attacks
+        if not is_safe_tar_member(member):
+            logging.warning(f"Skipping potentially unsafe tar member: {member.name}")
+            continue
+        
         if should_extract_file(member.name):
             try:
                 f = tar.extractfile(member)
@@ -458,35 +465,10 @@ def extract_build_files_to_memory(tar):
                     except UnicodeDecodeError:
                         # Try latin-1 as fallback
                         files_content[member.name] = content.decode('latin-1')
-            except Exception as e:
-                print(f"Warning: Could not extract {member.name}: {e}")
+            except (tarfile.TarError, IOError, OSError) as e:
+                logging.warning(f"Could not extract {member.name}: {e}")
     
     return files_content
-
-
-class VirtualFileSystem:
-    """A virtual filesystem that holds file contents in memory."""
-    
-    def __init__(self, files_content, base_path='/virtual'):
-        self.files = files_content  # dict: path -> content
-        self.base_path = base_path
-    
-    def read_file(self, path):
-        """Read a file from the virtual filesystem."""
-        # Normalize path
-        if path.startswith(self.base_path):
-            path = path[len(self.base_path):].lstrip('/')
-        return self.files.get(path)
-    
-    def get_all_files(self):
-        """Get all file paths in the virtual filesystem."""
-        return list(self.files.keys())
-    
-    def file_exists(self, path):
-        """Check if a file exists."""
-        if path.startswith(self.base_path):
-            path = path[len(self.base_path):].lstrip('/')
-        return path in self.files
 
 
 def parse_configure_from_content(content):
@@ -621,7 +603,7 @@ def parse_configure_from_content(content):
 
 def parse_automake_from_content(content, current_am_ver):
     """Parse Automake file content directly from string."""
-    content_clean = clean_makefile_content(content)
+    content_clean = clean_comment_lines(content)
     
     am_options = re.search(r'AUTOMAKE_OPTIONS\s*=\s*([^\n]*)', content_clean, re.M)
     if am_options:
@@ -636,7 +618,7 @@ def parse_automake_from_content(content, current_am_ver):
 
 def parse_cmake_from_content(content):
     """Parse CMakeLists.txt content directly from string."""
-    content_clean = clean_cmake_meson_content(content)
+    content_clean = clean_comment_lines(content)
     
     min_req = re.search(r'cmake_minimum_required\s*\(\s*VERSION\s*(\d+\.\d+(?:\.\d+)?)', content_clean, re.I | re.M)
     ver = min_req.group(1) if min_req else None
@@ -664,7 +646,7 @@ def parse_cmake_from_content(content):
 def parse_meson_from_content(content):
     """Parse meson.build content directly from string."""
     raw_content = content
-    content_clean = clean_cmake_meson_content(content)
+    content_clean = clean_comment_lines(content)
     
     ver_match = re.search(r'meson_version\s*:\s*[\'\"]\s*([><=]+)?\s*(\d+\.\d+(?:\.\d+)?)', content_clean, re.I | re.M)
     ver = ver_match.group(2) if ver_match else 'Not specified'
@@ -751,28 +733,130 @@ def parse_meson_from_content(content):
     return ver, sorted(opts), sorted(deps)
 
 
-def analyze_tar_archive(archive_path):
-    """Analyze build systems within a tar archive without extracting to disk."""
-    print(f"Analyzing tar archive: {archive_path}")
-    print("(Reading directly from archive without extracting to disk)")
-    print()
+def analyze_directory(directory):
+    """Analyze build systems in a directory.
+    
+    Returns a dict with all discovered build system information.
+    """
+    results = {
+        'source': directory,
+        'type': 'directory',
+        'projects': []
+    }
+    
+    # Autotools
+    autotools_roots = find_project_roots(directory, ['configure.ac', 'configure.in'])
+    for root in autotools_roots:
+        config_files_in_root = [os.path.join(root, f) for f in os.listdir(root) if f.lower() in {'configure.ac', 'configure.in'}]
+        if not config_files_in_root:
+            continue
+        config_file = config_files_in_root[0]
+        ac_ver, am_ver, opts, env_vars, deps = parse_configure(config_file)
+        # am_files under root
+        am_files = []
+        for r, d, f in os.walk(root):
+            for file in f:
+                if file.lower().endswith('.am') or file.lower() == 'makefile.in' or file.lower() == 'makefile':
+                    am_files.append(os.path.join(r, file))
+        for am_file in am_files:
+            am_ver = parse_automake(am_file, am_ver)
+        
+        results['projects'].append({
+            'type': 'autotools',
+            'path': root,
+            'autoconf_version': ac_ver,
+            'automake_version': am_ver,
+            'options': opts,
+            'environment_variables': env_vars,
+            'dependencies': deps
+        })
+    
+    # CMake
+    cmake_roots = find_project_roots(directory, ['cmakelists.txt'])
+    for root in cmake_roots:
+        cmake_files = []
+        for r, d, f in os.walk(root):
+            for file in f:
+                if file.lower() == 'cmakelists.txt':
+                    cmake_files.append(os.path.join(r, file))
+        if not cmake_files:
+            continue
+        cmake_vers = []
+        opts = set()
+        deps = set()
+        for file in cmake_files:
+            ver, file_opts, file_deps = parse_cmake(file)
+            if ver:
+                cmake_vers.append(ver)
+            opts.update(file_opts)
+            deps.update(file_deps)
+        cmake_ver = max(cmake_vers, key=version_key) if cmake_vers else 'Not specified'
+        
+        results['projects'].append({
+            'type': 'cmake',
+            'path': root,
+            'cmake_version': cmake_ver,
+            'options': sorted(opts),
+            'dependencies': sorted(deps)
+        })
+    
+    # Meson
+    meson_roots = find_project_roots(directory, ['meson.build'])
+    for root in meson_roots:
+        meson_files = []
+        for r, d, f in os.walk(root):
+            for file in f:
+                if file.lower() in {'meson.build', 'meson_options.txt', 'meson.options'}:
+                    meson_files.append(os.path.join(r, file))
+        if not meson_files:
+            continue
+        meson_vers = []
+        opts = set()
+        deps = set()
+        for file in meson_files:
+            ver, file_opts, file_deps = parse_meson(file)
+            if ver:
+                meson_vers.append(ver)
+            opts.update(file_opts)
+            deps.update(file_deps)
+        meson_ver = max(meson_vers, key=version_key) if meson_vers else 'Not specified'
+        
+        results['projects'].append({
+            'type': 'meson',
+            'path': root,
+            'meson_version': meson_ver,
+            'options': sorted(opts),
+            'dependencies': sorted(deps)
+        })
+    
+    return results
+
+
+def analyze_archive(archive_path):
+    """Analyze build systems within a tar archive without extracting to disk.
+    
+    Returns a dict with all discovered build system information.
+    """
+    results = {
+        'source': archive_path,
+        'type': 'archive',
+        'projects': []
+    }
     
     try:
         tar = open_tar_archive(archive_path)
-    except Exception as e:
-        print(f"Error opening archive: {e}")
-        sys.exit(1)
+    except (tarfile.TarError, IOError, OSError) as e:
+        logging.error(f"Error opening archive: {e}")
+        return results
     
     with tar:
-        # Extract only build system files into memory
         files_content = extract_build_files_to_memory(tar)
     
     if not files_content:
-        print("No build system files found in archive.")
-        return
+        return results
     
     # Organize files by their directory structure
-    autotools_files = {}  # dir -> list of (name, content)
+    autotools_files = {}
     cmake_files = {}
     meson_files = {}
     automake_files = {}
@@ -798,11 +882,8 @@ def analyze_tar_archive(archive_path):
                 automake_files[dirname] = []
             automake_files[dirname].append((path, content))
     
-    found_any = False
-    
     # Analyze Autotools projects
     for root_dir in sorted(autotools_files.keys()):
-        # Check if this is a subproject
         is_subproject = False
         for other_dir in autotools_files.keys():
             if other_dir != root_dir and root_dir.startswith(other_dir + '/'):
@@ -811,35 +892,26 @@ def analyze_tar_archive(archive_path):
         if is_subproject:
             continue
         
-        found_any = True
-        print(f"Autotools project at {root_dir}:")
-        
-        # Parse configure.ac/configure.in
         config_content = autotools_files[root_dir][0][1]
         ac_ver, am_ver, opts, env_vars, deps = parse_configure_from_content(config_content)
         
-        # Check automake files for version info
         for am_dir, am_file_list in automake_files.items():
             if am_dir.startswith(root_dir) or am_dir == root_dir:
                 for _, am_content in am_file_list:
                     am_ver = parse_automake_from_content(am_content, am_ver)
         
-        print(f"Autoconf version expected: {ac_ver}")
-        print(f"Automake version expected: {am_ver}")
-        print("Supported configure switches (sorted):")
-        for opt in opts:
-            print("    " + opt)
-        print("Environment variables (sorted):")
-        for var in env_vars:
-            print("    " + var)
-        print("Dependencies (sorted):")
-        for dep in deps:
-            print("    " + dep)
-        print()
+        results['projects'].append({
+            'type': 'autotools',
+            'path': root_dir,
+            'autoconf_version': ac_ver,
+            'automake_version': am_ver,
+            'options': opts,
+            'environment_variables': env_vars,
+            'dependencies': deps
+        })
     
     # Analyze CMake projects
     for root_dir in sorted(cmake_files.keys()):
-        # Check if this is a subproject
         is_subproject = False
         for other_dir in cmake_files.keys():
             if other_dir != root_dir and root_dir.startswith(other_dir + '/'):
@@ -848,14 +920,10 @@ def analyze_tar_archive(archive_path):
         if is_subproject:
             continue
         
-        found_any = True
-        print(f"CMake project at {root_dir}:")
-        
         cmake_vers = []
         all_opts = set()
         all_deps = set()
         
-        # Process all CMake files under this root
         for cmake_dir, cmake_file_list in cmake_files.items():
             if cmake_dir.startswith(root_dir) or cmake_dir == root_dir:
                 for _, cmake_content in cmake_file_list:
@@ -866,18 +934,17 @@ def analyze_tar_archive(archive_path):
                     all_deps.update(file_deps)
         
         cmake_ver = max(cmake_vers, key=version_key) if cmake_vers else 'Not specified'
-        print(f"CMake version expected: {cmake_ver}")
-        print("Supported options (sorted):")
-        for opt in sorted(all_opts):
-            print("    " + opt)
-        print("Dependencies (sorted):")
-        for dep in sorted(all_deps):
-            print("    " + dep)
-        print()
+        
+        results['projects'].append({
+            'type': 'cmake',
+            'path': root_dir,
+            'cmake_version': cmake_ver,
+            'options': sorted(all_opts),
+            'dependencies': sorted(all_deps)
+        })
     
     # Analyze Meson projects
     for root_dir in sorted(meson_files.keys()):
-        # Check if this is a subproject
         is_subproject = False
         for other_dir in meson_files.keys():
             if other_dir != root_dir and root_dir.startswith(other_dir + '/'):
@@ -886,14 +953,10 @@ def analyze_tar_archive(archive_path):
         if is_subproject:
             continue
         
-        found_any = True
-        print(f"Meson project at {root_dir}:")
-        
         meson_vers = []
         all_opts = set()
         all_deps = set()
         
-        # Process all Meson files under this root
         for meson_dir, meson_file_list in meson_files.items():
             if meson_dir.startswith(root_dir) or meson_dir == root_dir:
                 for _, meson_content in meson_file_list:
@@ -904,145 +967,124 @@ def analyze_tar_archive(archive_path):
                     all_deps.update(file_deps)
         
         meson_ver = max(meson_vers, key=version_key) if meson_vers else 'Not specified'
-        print(f"Meson version expected: {meson_ver}")
-        print("Supported options (sorted):")
-        for opt in sorted(all_opts):
-            print("    " + opt)
-        print("Dependencies (sorted):")
-        for dep in sorted(all_deps):
-            print("    " + dep)
+        
+        results['projects'].append({
+            'type': 'meson',
+            'path': root_dir,
+            'meson_version': meson_ver,
+            'options': sorted(all_opts),
+            'dependencies': sorted(all_deps)
+        })
+    
+    return results
+
+
+def print_results(results, output_json=False):
+    """Print analysis results in either text or JSON format."""
+    if output_json:
+        print(json.dumps(results, indent=2))
+        return
+    
+    source = results['source']
+    source_type = results['type']
+    
+    if source_type == 'archive':
+        print(f"Analyzing tar archive: {source}")
+        print("(Reading directly from archive without extracting to disk)")
         print()
     
-    if not found_any:
-        print("No build systems (autotools, cmake, meson) found in archive.")
+    projects = results.get('projects', [])
+    
+    if not projects:
+        if source_type == 'archive':
+            print("No build systems (autotools, cmake, meson) found in archive.")
+        else:
+            print(f"No build systems (autotools, cmake, meson) found in '{source}'.")
+        return
+    
+    for project in projects:
+        proj_type = project['type']
+        path = project['path']
+        
+        if proj_type == 'autotools':
+            print(f"Autotools project at {path}:")
+            print(f"Autoconf version expected: {project['autoconf_version']}")
+            print(f"Automake version expected: {project['automake_version']}")
+            print("Supported configure switches (sorted):")
+            for opt in project['options']:
+                print("    " + opt)
+            print("Environment variables (sorted):")
+            for var in project['environment_variables']:
+                print("    " + var)
+            print("Dependencies (sorted):")
+            for dep in project['dependencies']:
+                print("    " + dep)
+            print()
+        
+        elif proj_type == 'cmake':
+            print(f"CMake project at {path}:")
+            print(f"CMake version expected: {project['cmake_version']}")
+            print("Supported options (sorted):")
+            for opt in project['options']:
+                print("    " + opt)
+            print("Dependencies (sorted):")
+            for dep in project['dependencies']:
+                print("    " + dep)
+            print()
+        
+        elif proj_type == 'meson':
+            print(f"Meson project at {path}:")
+            print(f"Meson version expected: {project['meson_version']}")
+            print("Supported options (sorted):")
+            for opt in project['options']:
+                print("    " + opt)
+            print("Dependencies (sorted):")
+            for dep in project['dependencies']:
+                print("    " + dep)
+            print()
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("Usage: python build_analyzer.py <directory|archive>")
-        print("")
-        print("Analyze build systems in a directory or compressed tar archive.")
-        print("")
-        print("Supported archive formats:")
-        print("  .tar, .tar.gz, .tgz, .tar.bz2, .tbz2, .tar.xz, .txz")
-        if ZSTD_AVAILABLE:
-            print("  .tar.zst, .tar.zstd (zstandard installed)")
-        else:
-            print("  .tar.zst, .tar.zstd (requires: pip install zstandard)")
-        sys.exit(1)
+    parser = argparse.ArgumentParser(
+        description='Analyze build systems in a directory or compressed tar archive.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='''
+Supported archive formats:
+  .tar, .tar.gz, .tgz, .tar.bz2, .tbz2, .tar.xz, .txz
+  .tar.zst, .tar.zstd (requires: pip install zstandard)
+
+Examples:
+  python build_analyzer.py /path/to/source
+  python build_analyzer.py project-1.0.tar.xz
+  python build_analyzer.py --json project-1.0.tar.gz
+'''
+    )
+    parser.add_argument('target', help='Directory or tar archive to analyze')
+    parser.add_argument('--json', action='store_true', dest='output_json',
+                        help='Output results in JSON format for machine-readable output')
     
-    target = sys.argv[1]
+    args = parser.parse_args()
+    
+    target = args.target
     
     if not os.path.exists(target):
-        print(f"Error: '{target}' does not exist.")
+        print(f"Error: '{target}' does not exist.", file=sys.stderr)
         sys.exit(1)
     
     # Check if it's a tar archive
     if os.path.isfile(target) and is_tar_archive(target):
-        analyze_tar_archive(target)
+        results = analyze_archive(target)
+        print_results(results, args.output_json)
         return
     
     # Otherwise, treat as directory
     if not os.path.isdir(target):
-        print(f"Error: '{target}' is not a directory or supported archive.")
+        print(f"Error: '{target}' is not a directory or supported archive.", file=sys.stderr)
         sys.exit(1)
     
-    directory = target
-    
-    found_any = False
-    # Autotools
-    autotools_roots = find_project_roots(directory, ['configure.ac', 'configure.in'])
-    for root in autotools_roots:
-        found_any = True
-        print(f"Autotools project at {root}:")
-        config_files_in_root = [os.path.join(root, f) for f in os.listdir(root) if f.lower() in {'configure.ac', 'configure.in'}]
-        if not config_files_in_root:
-            continue
-        config_file = config_files_in_root[0]  # assume one
-        ac_ver, am_ver, opts, env_vars, deps = parse_configure(config_file)
-        # am_files under root
-        am_files = []
-        for r, d, f in os.walk(root):
-            for file in f:
-                if file.lower().endswith('.am') or file.lower() == 'makefile.in' or file.lower() == 'makefile':
-                    am_files.append(os.path.join(r, file))
-        for am_file in am_files:
-            am_ver = parse_automake(am_file, am_ver)
-        print(f"Autoconf version expected: {ac_ver}")
-        print(f"Automake version expected: {am_ver}")
-        print("Supported configure switches (sorted):")
-        for opt in opts:
-            print("    " + opt)
-        print("Environment variables (sorted):")
-        for var in env_vars:
-            print("    " + var)
-        print("Dependencies (sorted):")
-        for dep in deps:
-            print("    " + dep)
-        print()
-    # CMake
-    cmake_roots = find_project_roots(directory, ['cmakelists.txt'])
-    for root in cmake_roots:
-        found_any = True
-        print(f"CMake project at {root}:")
-        cmake_files = []
-        for r, d, f in os.walk(root):
-            for file in f:
-                if file.lower() == 'cmakelists.txt':
-                    cmake_files.append(os.path.join(r, file))
-        if not cmake_files:
-            continue
-        cmake_vers = []
-        opts = set()
-        deps = set()
-        for file in cmake_files:
-            ver, file_opts, file_deps = parse_cmake(file)
-            if ver:
-                cmake_vers.append(ver)
-            opts.update(file_opts)
-            deps.update(file_deps)
-        cmake_ver = max(cmake_vers, key=version_key) if cmake_vers else 'Not specified'
-        print(f"CMake version expected: {cmake_ver}")
-        print("Supported options (sorted):")
-        for opt in sorted(opts):
-            print("    " + opt)
-        print("Dependencies (sorted):")
-        for dep in sorted(deps):
-            print("    " + dep)
-        print()
-    # Meson
-    meson_roots = find_project_roots(directory, ['meson.build'])
-    for root in meson_roots:
-        found_any = True
-        print(f"Meson project at {root}:")
-        meson_files = []
-        for r, d, f in os.walk(root):
-            for file in f:
-                if file.lower() in {'meson.build', 'meson_options.txt', 'meson.options'}:
-                    meson_files.append(os.path.join(r, file))
-        if not meson_files:
-            continue
-        meson_vers = []
-        opts = set()
-        deps = set()
-        for file in meson_files:
-            ver, file_opts, file_deps = parse_meson(file)
-            if ver:
-                meson_vers.append(ver)
-            opts.update(file_opts)
-            deps.update(file_deps)
-        meson_ver = max(meson_vers, key=version_key) if meson_vers else 'Not specified'
-        print(f"Meson version expected: {meson_ver}")
-        print("Supported options (sorted):")
-        for opt in sorted(opts):
-            print("    " + opt)
-        print("Dependencies (sorted):")
-        for dep in sorted(deps):
-            print("    " + dep)
-        print()
-    
-    if not found_any:
-        print(f"No build systems (autotools, cmake, meson) found in '{directory}'.")
+    results = analyze_directory(target)
+    print_results(results, args.output_json)
+
 
 if __name__ == "__main__":
     main()
